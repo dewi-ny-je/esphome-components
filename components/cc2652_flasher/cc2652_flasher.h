@@ -1,5 +1,7 @@
-// cc2652_flasher.h - ESPHome external component for CC2652 flashing
 #pragma once
+
+#include "esphome/components/zigbee_firmware_baud/runtime_baud.h"
+#include "esphome/components/zigbee_firmware_baud/flash_status.h"
 
 #include <vector>
 #include <string>
@@ -37,6 +39,14 @@ class CC2652Flasher : public Component {
   void set_update_url(const std::string &u){ manifest_url_ = u; }
   void set_boot_baud(uint32_t b){ boot_baud_ = b; }
   void set_restore_baud(uint32_t b){ restore_baud_rate_ = b; }
+  void set_runtime_baud_rate(uint32_t b){ restore_baud_rate_ = b; application_baud_.manual(b); }
+  void set_baud_preference_hash(uint32_t hash){ application_baud_.set_preference_hash(hash); }
+  void set_runtime_baud_select(select::Select *value){ application_baud_.set_selector(value); }
+  const zigbee_firmware_baud::FlashStatus &get_flash_status() const { return flash_status_; }
+  template<typename F> void set_flash_listener(F &&listener) {
+    this->flash_status_.listener = std::forward<F>(listener);
+  }
+  bool is_applying_manifest_baud() const { return application_baud_.applying_manifest(); }
   void set_erase_mode(uint8_t m){ erase_mode_ = m; }  // 0=sector,1=bank,2=auto
   void set_verbose(bool v){ verbose_ = v; }
   void set_show_progress(bool v){ show_progress_ = v; }
@@ -47,7 +57,16 @@ class CC2652Flasher : public Component {
   void set_variant_text_sensor(esphome::text_sensor::TextSensor *t){ variant_text_ = t; }
   void set_check_on_boot(bool v){ check_on_boot_ = v; }
   void set_check_interval_days(uint16_t d){ if(d==0) d=7; check_interval_ms_ = (uint32_t)d * 24u * 60u * 60u * 1000u; }
-  void set_variant(uint8_t v){ variant_force_ = v; }
+  void set_variant(uint8_t v){
+    if (v != 0 && v != 2 && v != 7) return;
+    if (variant_force_ == v) return;
+    variant_force_ = v;
+    // A web selection must take effect immediately, without entering the ROM BSL.
+    uint8_t selected = choose_variant_();
+    if (variant_text_) variant_text_->publish_state(selected == 7 ? "CC2652P7" : selected == 2 ? "CC2652P2" : "Unknown");
+    // The previous manifest version may belong to a different hardware variant.
+    if (latest_text_) latest_text_->publish_state("");
+  }
   void set_detect_on_boot(bool v){ detect_on_boot_ = v; }
   void set_detect_on_boot_delay_ms(uint16_t d){ detect_on_boot_delay_ms_ = d; }
   void start_firmware_update(){ want_update_ = true; }
@@ -73,7 +92,7 @@ class CC2652Flasher : public Component {
   void flush_uart_();
   bool read_exact_(uint8_t *dst, size_t n, uint32_t timeout_ms=500);
   bool http_open_(const std::string &url, esp_http_client_handle_t &client, int timeout_ms=30000);
-  bool fetch_manifest_(const std::string &url, std::string &fw_url_out);
+  bool fetch_manifest_(const std::string &url, std::string &fw_url_out, uint8_t vsel, uint8_t product);
   static inline uint8_t sum8_(const std::vector<uint8_t>&v){ return sum8_(v.data(), v.size()); }
   bool send_packet_(const std::vector<uint8_t> &payload, uint32_t ack_timeout=1500);
   bool recv_status_snoop_(uint8_t &status, uint32_t total_timeout_ms=1200, uint32_t ib_gap_ms=15);
@@ -109,6 +128,12 @@ class CC2652Flasher : public Component {
   void run_check_update_();
   void run_detect_variant_();
   bool detect_variant_via_bsl_();
+  uint8_t choose_variant_() const {
+    if (variant_force_ == 2 || variant_force_ == 7) return variant_force_;
+    if (variant_detected_ == 2 || variant_detected_ == 7) return variant_detected_;
+    if (znp_product_ == 2 || znp_product_ == 7) return znp_product_;
+    return 0;
+  }
 
   esphome::uart::UARTComponent *uart_{nullptr};
   esphome::switch_::Switch *bsl_sw_{nullptr};
@@ -142,6 +167,9 @@ class CC2652Flasher : public Component {
   uint8_t znp_product_{0xFF};
   bool detect_on_boot_{true};
   uint16_t detect_on_boot_delay_ms_{0};
+  zigbee_firmware_baud::RuntimeBaud application_baud_;
+  zigbee_firmware_baud::FlashStatus flash_status_;
+  uint32_t manifest_baudrate_{0};
 };
 
 class UpdateFirmwareAction : public esphome::Action<> {
